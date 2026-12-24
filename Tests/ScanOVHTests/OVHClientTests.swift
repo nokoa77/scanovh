@@ -11,7 +11,8 @@ final class OVHClientTests: XCTestCase {
           <div data-product-id="24sk202" data-product-plancode=""></div>
         </div>
         """
-        let planJSON = #"[
+        let planJSON = #"""
+        [
             {
                 "fqn":"24sk202.ram-32g.softraid",
                 "planCode":"24sk202",
@@ -28,7 +29,8 @@ final class OVHClientTests: XCTestCase {
                     {"availability":"1H-low","datacenter":"gra"}
                 ]
             }
-        ]"#
+        ]
+        """#
         let catalogURL = URL(string: "https://eco.ovhcloud.com/fr/")!
         let apiBaseURL = URL(string: "https://www.ovh.com/engine/api/")!
         let loader: OVHDataLoader = { request in
