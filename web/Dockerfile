@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 
-FROM node:18-alpine AS builder
+FROM node:20-alpine AS builder
 
 WORKDIR /app
 
@@ -11,7 +11,7 @@ COPY package*.json ./
 RUN npm install --only=production
 
 # Image de production
-FROM node:18-alpine
+FROM node:20-alpine
 
 WORKDIR /app
 
