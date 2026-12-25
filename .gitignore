@@ -1,4 +1,7 @@
-.build/
-.swiftpm/
-DerivedData/
+node_modules/
+.env
+.config/
+config/*.json
+!.gitkeep
+npm-debug.log*
 .DS_Store
