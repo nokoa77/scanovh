@@ -2,88 +2,112 @@ const axios = require('axios');
 const cheerio = require('cheerio');
 
 const OVH_BASE_URL = process.env.OVH_BASE_URL || 'https://eco.ovhcloud.com';
-const FRENCH_DATACENTERS = ['Gravelines', 'Strasbourg', 'Roubaix', 'Beauharnois', 'Warsaw'];
+const FRENCH_DATACENTERS = ['Gravelines', 'Strasbourg', 'Roubaix'];
+const VAT_RATE = 1.20; // TVA 20%
 
 // ===== FONCTIONS DE PARSING =====
 
-/** Extrait la quantitÃ© de RAM en Go depuis une chaÃ®ne like "32 Go" */
 function parseRAM(ramStr) {
-  const match = ramStr.match(/(\d+)\s*Go/i);
+  if (!ramStr) return 0;
+  const match = ramStr.match(/(\d+)\s*(Go|GB)/i);
   return match ? parseInt(match[1]) : 0;
 }
 
-/** Extrait la taille totale des disques en Go depuis like "2x512 Go NVMe" */
 function parseDiskTotal(diskStr) {
-  const match = diskStr.match(/(\d+)x(\d+)\s*Go/i);
-  if (match) {
-    return parseInt(match[1]) * parseInt(match[2]);
+  if (!diskStr) return 0;
+  // Format "2 x 450 GB" ou "2x512 Go"
+  const multiMatch = diskStr.match(/(\d+)\s*x\s*(\d+)\s*(Go|GB|TB)/i);
+  if (multiMatch) {
+    const count = parseInt(multiMatch[1]);
+    const size = parseInt(multiMatch[2]);
+    const unit = multiMatch[3].toUpperCase();
+    const totalGB = count * size * (unit === 'TB' ? 1024 : 1);
+    return totalGB;
   }
-  const simpleMatch = diskStr.match(/(\d+)\s*Go/i);
-  return simpleMatch ? parseInt(simpleMatch[1]) : 0;
-}
-
-/** Extrait la vitesse max CPU en GHz depuis like "Intel Xeon-E 2136 (3.3-4.5 GHz)" */
-function parseCpuSpeed(cpuStr) {
-  const match = cpuStr.match(/([\d.]+)\s*GHz/i);
-  if (match) return parseFloat(match[1]);
-  const rangeMatch = cpuStr.match(/([\d.]+)\s*-\s*([\d.]+)/);
-  if (rangeMatch) return parseFloat(rangeMatch[2]);
+  const simpleMatch = diskStr.match(/(\d+)\s*(Go|GB|TB)/i);
+  if (simpleMatch) {
+    const size = parseInt(simpleMatch[1]);
+    const unit = simpleMatch[2].toUpperCase();
+    return unit === 'TB' ? size * 1024 : size;
+  }
   return 0;
 }
 
-/** Calcule le pourcentage d'Ã©cart */
+function parseCpuSpeed(cpuStr) {
+  if (!cpuStr) return 0;
+  // Format "3.8 GHz / 4.2 GHz" -> prendre la vitesse max
+  const matches = cpuStr.match(/([\d.]+)\s*GHz/gi);
+  if (matches && matches.length > 0) {
+    const speeds = matches.map(m => parseFloat(m.match(/([\d.]+)/)[1]));
+    return Math.max(...speeds);
+  }
+  return 0;
+}
+
+function parseCoresThreads(text) {
+  // Format "4 c / 8 t" ou "8c/16t"
+  const match = text.match(/(\d+)\s*c?\s*\/\s*(\d+)\s*t?/i);
+  if (match) {
+    return { cores: parseInt(match[1]), threads: parseInt(match[2]) };
+  }
+  return { cores: 0, threads: 0 };
+}
+
 function calculatePercentDiff(current, reference) {
-  if (reference === 0) return 0;
+  if (!reference || reference === 0) return 0;
   return ((current - reference) / reference) * 100;
 }
 
+function htToTtc(htPrice) {
+  return Math.round(htPrice * VAT_RATE * 100) / 100;
+}
+
 /**
- * Scanne la page des serveurs dedicated OVHcloud
- * @returns {Promise<Array>} Liste des serveurs trouvÃ©s
+ * Scanne la page des serveurs eco dedicated OVHcloud
+ * La page est a https://eco.ovhcloud.com/ (racine)
  */
 async function scanDedicatedServers() {
   const servers = [];
 
   try {
-    console.log('DÃ©but du scan des serveurs dedicated OVH...');
+    console.log('Debut du scan des serveurs eco dedicated OVH...');
 
-    const listUrl = `${OVH_BASE_URL}/serveurs/dedies`;
-    const response = await axios.get(listUrl, {
+    const response = await axios.get(OVH_BASE_URL + '/', {
       headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        'Accept-Language': 'fr-FR,fr;q=0.9,en;q=0.8',
       },
       timeout: 30000,
     });
 
     const $ = cheerio.load(response.data);
+    const pageText = $.root().text();
 
-    $('a[href*="/serveurs/dedies/"]').each((index, element) => {
-      const href = $(element).attr('href');
-      const text = $(element).text().trim();
-
-      if (href && text && !text.includes('Tous') && !text.includes('Comparer')) {
-        const serverId = href.split('/').pop();
-
-        servers.push({
-          id: serverId,
-          name: text,
-          url: href.startsWith('http') ? href : `${OVH_BASE_URL}${href}`,
-          datacenter: extractDatacenter(text),
-          status: 'unknown',
-          variants: [],
-        });
+    // La page liste les serveurs dans des blocs. On cherche les noms de serveurs
+    // suivi de leurs specs. Structure observee : blocs avec "CPU", "Memory", "Storage"
+    
+    // Approche : diviser le texte en sections par nom de serveur
+    // Les serveurs ont des noms comme KS-5, SYS-3, etc.
+    const serverNameRegex = /\b(KS-\d+|SYS-\d+|RG-\d+|SD-\d+)\b/g;
+    const names = [];
+    let match;
+    while ((match = serverNameRegex.exec(pageText)) !== null) {
+      if (!names.includes(match[1])) {
+        names.push(match[1]);
       }
-    });
+    }
 
-    console.log(`${servers.length} serveurs trouvÃ©s dans la liste`);
+    console.log(names.length + ' serveurs detectes: ' + names.join(', '));
 
-    for (const server of servers) {
+    // Pour chaque serveur, extraire ses details depuis le HTML
+    for (const name of names) {
       try {
-        const details = await scanServerDetails(server.url);
-        Object.assign(server, details);
-        await new Promise(resolve => setTimeout(resolve, 1000));
-      } catch (error) {
-        console.error(`Erreur pour ${server.name}:`, error.message);
+        const server = parseServerFromPage($, name, pageText);
+        if (server) {
+          servers.push(server);
+        }
+      } catch (e) {
+        console.error('Erreur parsing ' + name + ':', e.message);
       }
     }
 
@@ -94,98 +118,142 @@ async function scanDedicatedServers() {
   }
 }
 
-/**
- * Scan les dÃ©tails d'un serveur individuel
- */
-async function scanServerDetails(url) {
-  const response = await axios.get(url, {
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    },
-    timeout: 30000,
-  });
-
-  const $ = cheerio.load(response.data);
-  const details = {
-    cpu: '',
-    cpuSpeed: 0,
-    cores: 0,
-    threads: 0,
-    variants: [],
-    status: 'unavailable',
-  };
-
-  // Extraire le CPU
-  const cpuText = $('[class*="cpu"], [class*="processor"]').first().text().trim();
-  if (cpuText) {
-    details.cpu = cpuText;
-    details.cpuSpeed = parseCpuSpeed(cpuText);
+function parseServerFromPage($, name, pageText) {
+  // Extraire le bloc de texte pour ce serveur
+  // On cherche le nom puis on prend le texte jusqu'au serveur suivant
+  const allNames = pageText.match(/\b(KS-\d+|SYS-\d+|RG-\d+|SD-\d+)\b/g) || [];
+  const uniqueNames = [...new Set(allNames)];
+  const nameIndex = uniqueNames.indexOf(name);
+  const nextName = uniqueNames[nameIndex + 1];
+  
+  let blockText = pageText;
+  const namePos = pageText.indexOf(name);
+  if (namePos >= 0) {
+    blockText = pageText.substring(namePos);
+    if (nextName) {
+      const nextPos = blockText.indexOf(nextName, name.length);
+      if (nextPos > 0) {
+        blockText = blockText.substring(0, nextPos);
+      }
+    }
   }
-
-  // Extraire le nombre de cÅurs/threads
-  const pageText = $('body').text();
-  const coresMatch = pageText.match(/(\d+)\s*c[Åo]urs?/i);
-  const threadsMatch = pageText.match(/(\d+)\s*t(hreads?|hreads?)/i);
-  if (coresMatch) details.cores = parseInt(coresMatch[1]);
-  if (threadsMatch) details.threads = parseInt(threadsMatch[1]);
-
-  // Extraire les variants (RAM, disk, prix TTC)
-  $('[class*="config"], [class*="offer"], [class*="price"]').each((index, element) => {
-    const text = $(element).text().trim();
-    const priceMatch = text.match(/(\d+[.,]?\d*)\s*â¬/);
-    const ramMatch = text.match(/(\d+)\s*Go?\s*RAM/i);
-    const diskMatch = text.match(/(\d+x\d+)\s*(Go|TB)?\s*(NVMe|SSD|HDD)?/i);
-
+  
+  // Extraire le CPU
+  const cpuMatch = blockText.match(/CPU\s*\*?\*?\s*([A-Za-z0-9 \-\.]+)\s*\*?\*?\s*(\d+)\s*c\s*\/\s*(\d+)\s*t\s*\*?\*?\s*([\d\.]+)\s*GHz\s*\/\s*([\d\.]+)\s*GHz/i);
+  let cpu = '';
+  let cpuSpeed = 0;
+  let cores = 0;
+  let threads = 0;
+  if (cpuMatch) {
+    cpu = cpuMatch[1].trim();
+    cores = parseInt(cpuMatch[2]);
+    threads = parseInt(cpuMatch[3]);
+    cpuSpeed = parseFloat(cpuMatch[5]) || parseFloat(cpuMatch[4]) || 0;
+  } else {
+    // Essai avec format plus simple
+    const ctMatch = blockText.match(/(\d+)\s*c\s*\/\s*(\d+)\s*t/i);
+    if (ctMatch) {
+      cores = parseInt(ctMatch[1]);
+      threads = parseInt(ctMatch[2]);
+    }
+    const freqMatch = blockText.match(/([\d.]+)\s*GHz\s*\/\s*([\d.]+)\s*GHz/i);
+    if (freqMatch) cpuSpeed = parseFloat(freqMatch[2]);
+  }
+  
+  // Extraire la RAM
+  const ramMatch = blockText.match(/Memory\s*\*?\*?\s*(\d+)\s*GB\s*to\s*(\d+)\s*GB/i);
+  const ramMin = ramMatch ? parseInt(ramMatch[1]) : 0;
+  const ramMax = ramMatch ? parseInt(ramMatch[2]) : ramMin;
+  
+  // Extraire le Storage
+  const storageMatch = blockText.match(/Storage\s*\*?\*?\s*([\d\s xX]+(?:GB|TB)(?:\s*[-â]\s*[\d\s xX]+(?:GB|TB))?)/i);
+  const storageStr = storageMatch ? storageMatch[1].trim() : '';
+  
+  // Extraire les prix (HT -> TTC)
+  const priceMatches = blockText.match(/â¬\s*([\d.,]+)\s*ex\.\s*VAT\/month/gi) || [];
+  const variants = [];
+  const seenPrices = new Set();
+  for (const pm of priceMatches) {
+    const priceMatch = pm.match(/â¬\s*([\d.,]+)/);
     if (priceMatch) {
-      const ramStr = ramMatch ? `${ramMatch[1]} Go` : 'Non spÃ©cifiÃ©';
-      const diskStr = diskMatch ? diskMatch[0] : 'Non spÃ©cifiÃ©';
-
-      details.variants.push({
-        ram: ramStr,
-        ramGB: parseRAM(ramStr),
-        disk: diskStr,
-        diskTotalGB: parseDiskTotal(diskStr),
-        price: parseFloat(priceMatch[1].replace(',', '.')), // Prix TTC
+      const htPrice = parseFloat(priceMatch[1].replace(',', '.'));
+      if (!seenPrices.has(htPrice)) {
+        seenPrices.add(htPrice);
+        variants.push({
+          ram: ramMin + ' Go' + (ramMax > ramMin ? ' - ' + ramMax + ' Go' : ''),
+          ramGB: ramMin,
+          disk: storageStr || 'Non specifie',
+          diskTotalGB: parseDiskTotal(storageStr),
+          priceHT: htPrice,
+          price: htToTtc(htPrice),
+          available: true,
+        });
+      }
+    }
+  }
+  
+  if (variants.length === 0) {
+    // Prix par defaut si non trouve
+    const anyPrice = blockText.match(/â¬\s*([\d.,]+)/);
+    if (anyPrice) {
+      const htPrice = parseFloat(anyPrice[1].replace(',', '.'));
+      variants.push({
+        ram: ramMin + ' Go',
+        ramGB: ramMin,
+        disk: storageStr || 'Non specifie',
+        diskTotalGB: parseDiskTotal(storageStr),
+        priceHT: htPrice,
+        price: htToTtc(htPrice),
         available: true,
       });
     }
-  });
-
-  // DÃ©terminer le statut de commande
-  const orderButton = $('a, button').filter((index, el) => {
-    const text = $(el).text().toLowerCase();
-    return text.includes('commander') || text.includes('order') || text.includes('callback');
-  });
-
-  orderButton.each((index, el) => {
-    const text = $(el).text().toLowerCase();
-    if (text.includes('rappel') || text.includes('callback')) {
-      details.status = 'callback';
-    } else if (text.includes('commander') || text.includes('order')) {
-      details.status = 'available';
-    }
-  });
-
-  // Extraire le datacenter
-  const datacenterMatch = url.match(/(gravelines|strasbourg|roubaix|beauharnois|warsaw)/i);
-  if (datacenterMatch) {
-    details.datacenter = datacenterMatch[1];
   }
-
-  return details;
+  
+  // Determiner le statut
+  let status = 'unavailable';
+  if (blockText.match(/Configure/i) && !blockText.match(/Soon available|Request for a quote/i)) {
+    status = 'available';
+  } else if (blockText.match(/Request for a quote|callback/i)) {
+    status = 'callback';
+  } else if (blockText.match(/Soon available/i)) {
+    status = 'soon';
+  }
+  
+  // Extraire la localisation
+  let datacenter = 'Non specifie';
+  const locMatch = blockText.match(/Location\s*\*?\*?\s*([A-Za-z,\s]+)/i);
+  if (locMatch) {
+    const loc = locMatch[1];
+    if (loc.match(/Gravelines/i)) datacenter = 'Gravelines';
+    else if (loc.match(/Strasbourg/i)) datacenter = 'Strasbourg';
+    else if (loc.match(/Roubaix/i)) datacenter = 'Roubaix';
+    else if (loc.match(/France/i)) datacenter = 'France';
+  }
+  
+  if (cores === 0 && variants.length === 0) return null;
+  
+  return {
+    id: name.toLowerCase().replace('-', '_'),
+    name: name,
+    url: OVH_BASE_URL + '/',
+    datacenter: datacenter,
+    cpu: cpu,
+    cpuSpeed: cpuSpeed,
+    cores: cores,
+    threads: threads,
+    variants: variants,
+    status: status,
+  };
 }
 
 function extractDatacenter(text) {
-  const lower = text.toLowerCase();
+  const lower = (text || '').toLowerCase();
   if (lower.includes('gravelines')) return 'Gravelines';
   if (lower.includes('strasbourg')) return 'Strasbourg';
   if (lower.includes('roubaix')) return 'Roubaix';
-  return 'Non spÃ©cifiÃ©';
+  return 'Non specifie';
 }
 
-/**
- * Enrichit les serveurs avec les calculs d'Ã©carts par rapport Ã  la rÃ©fÃ©rence
- */
 function enrichWithDiffs(servers, reference) {
   const refRAM = parseRAM(reference.ram);
   const refDisk = parseDiskTotal(reference.disk);
@@ -211,7 +279,7 @@ function enrichWithDiffs(servers, reference) {
       cpuSpeed: serverSpeed,
       variants: variantsWithDiffs,
       summaryDiffs: {
-        price: variantsWithDiffs.length > 0 
+        price: variantsWithDiffs.length > 0
           ? calculatePercentDiff(Math.min(...variantsWithDiffs.map(v => v.price)), refPrice)
           : 0,
         ram: variantsWithDiffs.length > 0
@@ -226,18 +294,15 @@ function enrichWithDiffs(servers, reference) {
   });
 }
 
-/**
- * Filtre les serveurs selon les critÃ¨res
- */
 function filterServers(servers, filters) {
   return servers.filter(server => {
-    const matchesCores = server.cores >= filters.minCores;
-    const hasAvailableVariant = server.variants.some(v => 
-      v.available && v.price <= filters.maxPrice
+    const matchesCores = server.cores >= (filters.minCores || 0);
+    const hasAvailableVariant = server.variants.some(v =>
+      v.available && v.price <= (filters.maxPrice || 9999)
     );
     const isAvailable = server.status === 'available';
-    const isFrenchDC = FRENCH_DATACENTERS.some(dc => 
-      server.datacenter?.toLowerCase().includes(dc.toLowerCase())
+    const isFrenchDC = FRENCH_DATACENTERS.some(dc =>
+      server.datacenter && server.datacenter.toLowerCase().includes(dc.toLowerCase())
     );
 
     return matchesCores && hasAvailableVariant && isAvailable && isFrenchDC;
@@ -246,12 +311,13 @@ function filterServers(servers, filters) {
 
 module.exports = {
   scanDedicatedServers,
-  scanServerDetails,
   filterServers,
   enrichWithDiffs,
   parseRAM,
   parseDiskTotal,
   parseCpuSpeed,
   calculatePercentDiff,
+  htToTtc,
   FRENCH_DATACENTERS,
+  VAT_RATE,
 };
